@@ -53,18 +53,61 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
+function redactSecrets(text: string): string {
+  return text
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_API_KEY]')
+    .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]');
+}
+
 function extractCleanMessage(raw: string): string {
-  const trimmed = raw.trim();
+  const trimmed = redactSecrets(raw.trim());
   if (trimmed.startsWith('{')) {
     try {
       const parsed = JSON.parse(trimmed) as { error?: { message?: string }; message?: string };
-      if (parsed.error?.message) return parsed.error.message;
-      if (parsed.message) return parsed.message;
+      if (parsed.error?.message) return redactSecrets(parsed.error.message);
+      if (parsed.message) return redactSecrets(parsed.message);
     } catch {
       // fall through
     }
   }
   return trimmed;
+}
+
+function getSafeErrorMetadata(err: unknown): {
+  name: string;
+  status?: number;
+  code?: string;
+  rawMessage: string;
+  cleanMessage: string;
+} {
+  const record = (err && typeof err === 'object' ? err : {}) as {
+    name?: unknown;
+    status?: unknown;
+    code?: unknown;
+    message?: unknown;
+  };
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : typeof record.message === 'string'
+        ? record.message
+        : String(err);
+
+  return {
+    name: err instanceof Error ? err.name : typeof record.name === 'string' ? record.name : 'UnknownError',
+    status: typeof record.status === 'number' ? record.status : undefined,
+    code: typeof record.code === 'string' ? record.code : undefined,
+    rawMessage: redactSecrets(rawMessage),
+    cleanMessage: extractCleanMessage(rawMessage),
+  };
+}
+
+function isLocationUnsupportedError(rawMessage: string): boolean {
+  const lower = rawMessage.toLowerCase();
+  return (
+    lower.includes('user location is not supported') ||
+    (lower.includes('failed_precondition') && lower.includes('location'))
+  );
 }
 
 function isTransientError(err: unknown): boolean {
@@ -128,11 +171,20 @@ async function generateWithResilience(
       return result;
     } catch (err) {
       lastError = err;
-      const msg = extractCleanMessage(err instanceof Error ? err.message : String(err));
+      const meta = getSafeErrorMetadata(err);
+      const transient = isTransientError(err);
       console.warn(
-        `[CareerOS AI] ${operation}: attempt ${i + 1} (${attempt.model}) failed: ${msg}`
+        `[CareerOS AI] ${operation}: attempt ${i + 1} (${attempt.model}) failed in ${Date.now() - startedAt}ms ` +
+          `(name=${meta.name}, status=${meta.status ?? 'n/a'}, code=${meta.code ?? 'n/a'}, transient=${transient}): ${meta.cleanMessage}`
       );
-      if (!isTransientError(err)) {
+      if (isLocationUnsupportedError(meta.rawMessage)) {
+        console.error(
+          `[CareerOS AI] Diagnostic: Google Gemini rejected the request due to the host server's outbound IP/region ` +
+            `(renderHosted=${Boolean(process.env.RENDER)}, renderRegion=${process.env.RENDER_REGION || 'unset'}). ` +
+            `Skipping retries/fallback because location restrictions apply to all models from this region.`
+        );
+      }
+      if (!transient) {
         break;
       }
     }
@@ -145,8 +197,7 @@ function mapGeminiError(err: unknown): never {
   if (err instanceof GeminiServiceError) {
     throw err;
   }
-  const rawMessage = err instanceof Error ? err.message : 'Unknown Gemini API error';
-  const cleanMessage = extractCleanMessage(rawMessage);
+  const { rawMessage, cleanMessage } = getSafeErrorMetadata(err);
   const lower = rawMessage.toLowerCase();
 
   // NOTE: Never emit HTTP 403/502/503/504 because AI Studio's nginx proxy
@@ -156,6 +207,13 @@ function mapGeminiError(err: unknown): never {
       'Gemini API key was rejected. Please verify GEMINI_API_KEY in Settings > Secrets and try again.',
       401,
       'API_KEY_INVALID'
+    );
+  }
+  if (isLocationUnsupportedError(rawMessage)) {
+    throw new GeminiServiceError(
+      `Gemini request failed: ${cleanMessage} (Google Gemini API rejected this server's deployment region/outbound IP.)`,
+      424,
+      'LOCATION_UNSUPPORTED'
     );
   }
   if (lower.includes('429') || lower.includes('resource_exhausted')) {

@@ -288,7 +288,12 @@ async function createServer() {
   const port = Number(process.env.PORT || 3000);
   app.listen(port, '0.0.0.0', () => {
     console.log(
-      `CareerOS server listening on http://0.0.0.0:${port} (Gemini configured: ${isGeminiKeyConfigured()})`
+      `CareerOS server listening on http://0.0.0.0:${port} (` +
+        `env=${process.env.NODE_ENV || 'development'}, ` +
+        `node=${process.version}, ` +
+        `renderHosted=${Boolean(process.env.RENDER)}, ` +
+        `renderRegion=${process.env.RENDER_REGION || 'unset'}, ` +
+        `geminiConfigured=${isGeminiKeyConfigured()})`
     );
   });
 }
