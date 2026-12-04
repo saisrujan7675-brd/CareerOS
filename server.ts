@@ -4,16 +4,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  AiServiceError,
   askCareerAgent,
-  GeminiServiceError,
   generateCareerDiscovery,
   generateCareerRoadmap,
   generateProjectSuggestions,
   generateSkillGapAnalysis,
   generateWeeklyActionPlan,
-  isGeminiKeyConfigured,
-} from './server/gemini.ts';
-import type { AgentWorkspaceContext } from './server/gemini.ts';
+  getActiveProviderInfo,
+  isAiConfigured,
+} from './server/aiProvider.ts';
+import type { AgentWorkspaceContext } from './server/aiProvider.ts';
 import type { AgentMessage, ProjectDifficulty, StudentProfile } from './src/types/career.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -71,12 +72,14 @@ async function createServer() {
   });
 
   app.get('/api/health', (_req, res) => {
-    const keyConfigured = isGeminiKeyConfigured();
+    const info = getActiveProviderInfo();
     res.json({
       success: true,
       status: 'ok',
-      geminiConfigured: keyConfigured,
-      model: 'gemini-4-hydrogen',
+      provider: info.provider,
+      aiConfigured: info.configured,
+      geminiConfigured: info.configured,
+      model: info.model,
     });
   });
 
@@ -287,19 +290,22 @@ async function createServer() {
 
   const port = Number(process.env.PORT || 3000);
   app.listen(port, '0.0.0.0', () => {
+    const info = getActiveProviderInfo();
     console.log(
       `CareerOS server listening on http://0.0.0.0:${port} (` +
         `env=${process.env.NODE_ENV || 'development'}, ` +
         `node=${process.version}, ` +
+        `provider=${info.provider}, ` +
+        `model=${info.model}, ` +
+        `aiConfigured=${isAiConfigured()}, ` +
         `renderHosted=${Boolean(process.env.RENDER)}, ` +
-        `renderRegion=${process.env.RENDER_REGION || 'unset'}, ` +
-        `geminiConfigured=${isGeminiKeyConfigured()})`
+        `renderRegion=${process.env.RENDER_REGION || 'unset'})`
     );
   });
 }
 
 function handleApiError(res: express.Response, endpoint: string, err: unknown) {
-  if (err instanceof GeminiServiceError) {
+  if (err instanceof AiServiceError) {
     console.warn(`[CareerOS AI] ${endpoint} failed [${err.code}]: ${err.message}`);
     sendFailure(res, err.status, err.code, err.message);
     return;
